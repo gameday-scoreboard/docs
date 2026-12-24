@@ -10,6 +10,14 @@ name: Publish
 # check compares it with the live copy. A run by hand always publishes, and
 # can publish another branch of the firmware repo for a while, with a
 # warning, since the live docs then describe that branch.
+#
+# GitHub turns a public repo's schedule off after 60 days with no commit in
+# it, however often it runs and publishes. This repo had none after
+# 2026-10-18, so the schedule went off on 2026-12-17 without a word. The
+# record job commits each publish of main to published.txt, and the date again
+# after 45 quiet days, so that can't happen between releases. Turning a
+# schedule back on is a button on the Actions tab, or:
+#   gh workflow enable publish.yml -R gameday-scoreboard/docs
 
 on:
   schedule:
@@ -79,6 +87,9 @@ jobs:
         with:
           repository: gameday-scoreboard/gameday-scoreboard
           ref: ${{ needs.check.outputs.sha }}
+          # Each page's "Last updated" is its last commit's date. With only the
+          # newest commit here, every page says the day of the release.
+          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -124,3 +135,24 @@ jobs:
           fi
           echo "::error::$SITE still serves $got three minutes after deploying $SHA"
           exit 1
+
+  record:
+    name: Record the publish
+    needs: [check, build, deploy]
+    # Also when there was nothing to publish; not after a failed one, and not
+    # for another branch, here or in the firmware repo.
+    if: >-
+      ${{ !cancelled() && needs.check.result == 'success' && needs.build.result != 'failure'
+      && needs.deploy.result != 'failure' && (inputs.ref || 'main') == 'main' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - name: Commit what was published, or the date after 45 quiet days
+        env:
+          PUBLISHED: ${{ needs.deploy.result == 'success' }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: bash record.sh
