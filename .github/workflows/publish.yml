@@ -149,7 +149,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - name: Commit what is live, or the date after 45 quiet days
+        with:
+          ref: main
+      - name: Commit what was published, or the date after 45 quiet days
         env:
           PUBLISHED: ${{ needs.deploy.result == 'success' }}
           SHA: ${{ needs.check.outputs.sha }}
