@@ -1,15 +1,15 @@
 name: Publish
 
-# Build docs.gameday-scoreboard.com from the firmware repo's main branch and
-# deploy it to this repo's GitHub Pages site. The pages are in
+# Build docs.gameday-scoreboard.com from the firmware repo and deploy it to
+# this repo's GitHub Pages site. The pages are in
 # gameday-scoreboard/gameday-scoreboard under docs/wiki; nothing here is
-# edited to change the site.
+# edited to change the site. pick.sh chooses between its docs-current and
+# main branches.
 #
-# Runs every 15 minutes and skips when main hasn't moved since the last
-# publish: the deployed site carries main's commit in /version.txt, and the
-# check compares it with the live copy. A run by hand always publishes, and
-# can publish another branch of the firmware repo for a while, with a
-# warning, since the live docs then describe that branch.
+# Runs every 15 minutes and skips when the chosen commit is already live: the
+# deployed site carries its commit in /version.txt, and the check compares
+# the two. A run by hand always publishes, and can publish another branch of
+# the firmware repo until the next scheduled run.
 
 on:
   schedule:
@@ -17,8 +17,8 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch of the firmware repo to publish (main unless the live docs should describe another branch for a while)
-        default: main
+        description: Branch of the firmware repo to publish. Leave empty for the usual one, docs-current or main.
+        default: ""
 
 permissions:
   contents: read
@@ -34,32 +34,42 @@ env:
   SITE: https://docs.gameday-scoreboard.com
 
 jobs:
+  # GitHub turns a schedule off after 60 days with no commit in the repo, and
+  # this repo rarely gets one. Enabling the workflow restarts the count.
+  keep-on:
+    name: Keep the schedule on
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/publish.yml/enable"
+
   check:
-    name: Has main moved
+    name: Have the docs moved
     runs-on: ubuntu-latest
     outputs:
       go: ${{ steps.compare.outputs.go }}
-      sha: ${{ steps.compare.outputs.sha }}
+      sha: ${{ steps.pick.outputs.sha }}
+      missed: ${{ steps.pick.outputs.missed }}
     steps:
-      - id: compare
+      - uses: actions/checkout@v7
+      - name: Choose the branch
+        id: pick
         env:
           GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+        run: bash pick.sh
+      - name: Compare it with the live site
+        id: compare
+        env:
           FORCE: ${{ github.event_name == 'workflow_dispatch' }}
-          REF: ${{ inputs.ref || 'main' }}
+          REF: ${{ steps.pick.outputs.ref }}
+          sha: ${{ steps.pick.outputs.sha }}
         run: |
           set -euo pipefail
-          if [ "$REF" != main ]; then
-            echo "::warning::Publishing the firmware repo's $REF branch, not main, so the live docs describe that branch until the next publish of main."
-          fi
-          sha=$(gh api "repos/$SOURCE_REPO/commits/$REF" --jq .sha)
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          # Until the docs are promoted to main, main has no docs/wiki; leave
-          # the live site alone rather than fail every 15 minutes.
-          if ! gh api "repos/$SOURCE_REPO/contents/docs/wiki/package.json?ref=$sha" --silent 2>/dev/null; then
-            echo "::notice::$REF has no docs/wiki yet, so the live site stays as it is."
-            echo "go=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           live=$(curl -fsSL "$SITE/version.txt?run=$GITHUB_RUN_ID" 2>/dev/null || echo none)
           echo "$REF is $sha, live is $live"
           if [ "$FORCE" = true ] || [ "$live" != "$sha" ]; then
@@ -123,4 +133,13 @@ jobs:
             exit 0
           fi
           echo "::error::$SITE still serves $got three minutes after deploying $SHA"
+          exit 1
+      # The site is up to date with the release, but fixes that were live
+      # before it are gone, so say so in red instead of dropping them quietly.
+      - name: No early fix was dropped
+        if: needs.check.outputs.missed != ''
+        env:
+          MISSED: ${{ needs.check.outputs.missed }}
+        run: |
+          echo "::error::The release is live, but these docs fixes from docs-current aren't in it: $MISSED Start docs-current again from main, copy them over and run Publish."
           exit 1
