@@ -89,6 +89,9 @@ jobs:
         with:
           repository: gameday-scoreboard/gameday-scoreboard
           ref: ${{ needs.check.outputs.sha }}
+          # Every commit: each page's Last updated line is its last commit's
+          # date. With only the newest one they all say the release's day.
+          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: 24
