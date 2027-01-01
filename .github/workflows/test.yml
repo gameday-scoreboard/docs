@@ -1,0 +1,21 @@
+name: Test
+
+# pick.sh chooses what the Publish workflow builds. Its selftest runs it
+# against small repos it makes: a release, a page merged straight into main,
+# a fix that no longer applies.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    name: pick.sh selftest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash pick.sh --selftest

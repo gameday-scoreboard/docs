@@ -4,12 +4,16 @@ name: Publish
 # this repo's GitHub Pages site. The pages are in
 # gameday-scoreboard/gameday-scoreboard under docs/wiki; nothing here is
 # edited to change the site. pick.sh chooses between its docs-current and
-# main branches.
+# main branches, and keeps docs-current's fixes on top of main when main has
+# moved ahead without them.
 #
-# Runs every 15 minutes and skips when the chosen commit is already live: the
-# deployed site carries its commit in /version.txt, and the check compares
-# the two. A run by hand always publishes, and can publish another branch of
-# the firmware repo until the next scheduled run.
+# Runs every 15 minutes and skips when the chosen version is already live: the
+# deployed site carries it in /version.txt, and the check compares the two. A
+# run by hand always publishes, and can publish another branch of the firmware
+# repo until the next scheduled run.
+#
+# A fix that was live and can't be kept is named in /version.txt, and every
+# run fails on it until docs-current is started again from main with the fix.
 
 on:
   schedule:
@@ -53,61 +57,81 @@ jobs:
     outputs:
       go: ${{ steps.compare.outputs.go }}
       sha: ${{ steps.pick.outputs.sha }}
-      missed: ${{ steps.pick.outputs.missed }}
+      version: ${{ steps.pick.outputs.version }}
+      keep: ${{ steps.pick.outputs.keep }}
     steps:
       - uses: actions/checkout@v7
       - name: Choose the branch
         id: pick
         env:
-          GH_TOKEN: ${{ github.token }}
           REF: ${{ inputs.ref }}
-        run: bash pick.sh
+        # Commits only, no files: enough to compare the branches.
+        run: |
+          set -euo pipefail
+          git clone -q --bare --no-tags --filter=tree:0 "https://github.com/$SOURCE_REPO" "$RUNNER_TEMP/source.git"
+          bash pick.sh choose "$RUNNER_TEMP/source.git"
       - name: Compare it with the live site
         id: compare
         env:
           FORCE: ${{ github.event_name == 'workflow_dispatch' }}
-          REF: ${{ steps.pick.outputs.ref }}
-          sha: ${{ steps.pick.outputs.sha }}
+          VERSION: ${{ steps.pick.outputs.version }}
         run: |
           set -euo pipefail
-          live=$(curl -fsSL "$SITE/version.txt?run=$GITHUB_RUN_ID" 2>/dev/null || echo none)
-          echo "$REF is $sha, live is $live"
-          if [ "$FORCE" = true ] || [ "$live" != "$sha" ]; then
-            echo "go=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Up to date, nothing to publish."
-            echo "go=false" >> "$GITHUB_OUTPUT"
-          fi
+          LIVE=$(curl -fsSL "$SITE/version.txt?run=$GITHUB_RUN_ID" 2>/dev/null || echo none)
+          LIVE=$LIVE bash pick.sh compare
+      # Nothing new to publish, and the live site is still without a fix it
+      # had: keep saying so, on every run.
+      - name: Every early fix is live
+        if: steps.compare.outputs.go == 'false' && steps.compare.outputs.missing != ''
+        env:
+          MISSING: ${{ steps.compare.outputs.missing }}
+        run: |
+          echo "::error::These docs fixes from docs-current were live and no longer apply on top of main, so the live site is without them: $MISSING. Start docs-current again from main, copy them over and run Publish."
+          exit 1
 
   build:
     name: Build docs
     needs: check
     if: needs.check.outputs.go == 'true'
     runs-on: ubuntu-latest
+    outputs:
+      dropped: ${{ steps.keep.outputs.dropped }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          path: publisher
       - uses: actions/checkout@v7
         with:
           repository: gameday-scoreboard/gameday-scoreboard
           ref: ${{ needs.check.outputs.sha }}
+          path: source
           # Every commit: each page's Last updated line is its last commit's
           # date. With only the newest one they all say the release's day.
           fetch-depth: 0
+      - name: Keep the early fixes main doesn't have
+        id: keep
+        working-directory: source
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          KEEP: ${{ needs.check.outputs.keep }}
+        # KEEP is a list of commits, one argument each.
+        run: bash ../publisher/pick.sh keep "$RUNNER_TEMP/version.txt" "$VERSION" $KEEP
       - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: docs/wiki/package-lock.json
+          cache-dependency-path: source/docs/wiki/package-lock.json
       - name: Install
-        working-directory: docs/wiki
+        working-directory: source/docs/wiki
         run: npm ci
       - name: Build
-        working-directory: docs/wiki
+        working-directory: source/docs/wiki
         run: npm run build
-      - name: Stamp the build with its source commit
-        run: echo "${{ needs.check.outputs.sha }}" > docs/wiki/dist/version.txt
+      - name: Stamp the build with its version
+        run: cp "$RUNNER_TEMP/version.txt" source/docs/wiki/dist/version.txt
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: docs/wiki/dist
+          path: source/docs/wiki/dist
 
   deploy:
     name: Publish to GitHub Pages
@@ -121,12 +145,13 @@ jobs:
         uses: actions/deploy-pages@v5
       - name: The docs are live
         env:
-          SHA: ${{ needs.check.outputs.sha }}
+          SHA: ${{ needs.check.outputs.version }}
         run: |
           set -uo pipefail
           got=none
           for i in $(seq 1 12); do
-            got=$(curl -fsSL "$SITE/version.txt?run=$GITHUB_RUN_ID-$i" 2>/dev/null || echo none)
+            got=$(curl -fsSL "$SITE/version.txt?run=$GITHUB_RUN_ID-$i" 2>/dev/null | head -n1)
+            got=${got:-none}
             if [ "$got" = "$SHA" ]; then echo "Live: $SITE at $SHA"; exit 0; fi
             echo "try $i: live has $got"
             sleep 15
@@ -137,12 +162,12 @@ jobs:
           fi
           echo "::error::$SITE still serves $got three minutes after deploying $SHA"
           exit 1
-      # The site is up to date with the release, but fixes that were live
-      # before it are gone, so say so in red instead of dropping them quietly.
-      - name: No early fix was dropped
-        if: needs.check.outputs.missed != ''
+      # The rest is live, but a fix that was live before isn't, so say so in
+      # red instead of dropping it quietly. The check job says it from here on.
+      - name: Every early fix is live
+        if: needs.build.outputs.dropped != ''
         env:
-          MISSED: ${{ needs.check.outputs.missed }}
+          DROPPED: ${{ needs.build.outputs.dropped }}
         run: |
-          echo "::error::The release is live, but these docs fixes from docs-current aren't in it: $MISSED Start docs-current again from main, copy them over and run Publish."
+          echo "::error::These docs fixes from docs-current no longer apply on top of main, so the live site is without them: $DROPPED Start docs-current again from main, copy them over and run Publish."
           exit 1
