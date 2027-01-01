@@ -86,7 +86,7 @@ jobs:
         env:
           MISSING: ${{ steps.compare.outputs.missing }}
         run: |
-          echo "::error::These docs fixes from docs-current were live and no longer apply on top of main, so the live site is without them: $MISSING. Start docs-current again from main, copy them over and run Publish."
+          echo "::error::These docs fixes from docs-current were live and no longer apply on top of main, so the live site is built without them: $MISSING. Start docs-current again from main, copy over each one main doesn't already have and run Publish."
           exit 1
 
   build:
@@ -150,7 +150,9 @@ jobs:
           set -uo pipefail
           got=none
           for i in $(seq 1 12); do
-            got=$(curl -fsSL "$SITE/version.txt?run=$GITHUB_RUN_ID-$i" 2>/dev/null | head -n1)
+            # The step runs under bash -e: without "|| true" one failed request
+            # would end it with the other tries unused.
+            got=$(curl -fsSL "$SITE/version.txt?run=$GITHUB_RUN_ID-$i" 2>/dev/null | head -n1) || true
             got=${got:-none}
             if [ "$got" = "$SHA" ]; then echo "Live: $SITE at $SHA"; exit 0; fi
             echo "try $i: live has $got"
@@ -169,5 +171,5 @@ jobs:
         env:
           DROPPED: ${{ needs.build.outputs.dropped }}
         run: |
-          echo "::error::These docs fixes from docs-current no longer apply on top of main, so the live site is without them: $DROPPED Start docs-current again from main, copy them over and run Publish."
+          echo "::error::These docs fixes from docs-current no longer apply on top of main, so the live site is built without them: $DROPPED Start docs-current again from main, copy over each one main doesn't already have and run Publish."
           exit 1

@@ -7,6 +7,8 @@
 # fix that main doesn't have is copied on top of it for the build, so a fix
 # that was live stays live. A fix that no longer applies can't be kept: the
 # site says which in /version.txt, and every run fails until it is sorted out.
+# A fix main already has, as the same change or as pages that come out the
+# same as docs-current's, isn't one of those.
 #
 #   pick.sh choose <git dir>    A bare clone of the firmware repo (commits are
 #                               enough). Writes ref, sha, version and keep to
@@ -78,39 +80,81 @@ compare() {
 }
 
 keep() {
-  local file=$1 version=$2 dropped="" sha when
+  local file=$1 version=$2 dropped="" clash="" sha when main tip="" said path same
   shift 2
   # Nothing is pushed: the commits exist so each page's Last updated date is
   # its fix's date. The committer and date are fixed so a rebuild is the same.
   export GIT_COMMITTER_NAME="docs publisher" GIT_COMMITTER_EMAIL="docs@gameday-scoreboard.com"
   echo "$version" > "$file"
+  main=$(git rev-parse HEAD)
+  # With fixes to keep, the version is <main>+<the docs-current commit>.
+  case $version in *+*) tip=${version#*+} ;; esac
+  said=$(mktemp)
   for sha in "$@"; do
     git cat-file -e "$sha^{commit}" 2> /dev/null || git fetch -q --no-tags origin "$BRANCH"
     when=$(git log -1 --format=%cI "$sha")
-    if GIT_COMMITTER_DATE=$when git cherry-pick "$sha" > /dev/null 2>&1; then
+    if GIT_COMMITTER_DATE=$when git cherry-pick "$sha" > "$said" 2>&1; then
       echo "Kept $(title "$sha")"
+    elif ! git rev-parse -q --verify CHERRY_PICK_HEAD > /dev/null; then
+      # git stopped before it tried the change (a file in the way, an index it
+      # can't write), so nothing says whether main has this fix. Stop the
+      # build: the live site stays as it is and the run is red.
+      cat "$said"
+      rm -f "$said"
+      echo "::error::Couldn't copy this docs fix on top of main: $(title "$sha")"
+      return 1
     elif [ -z "$(git diff --name-only --diff-filter=U)" ] && git diff --cached --quiet; then
       # Nothing left to apply: main has the same change under another commit.
-      git cherry-pick --skip > /dev/null 2>&1 || git cherry-pick --abort > /dev/null 2>&1 || true
+      git cherry-pick --skip
       echo "Already in main: $(title "$sha")"
     else
       git cherry-pick --abort
+      # main made this same change under another commit, then changed those
+      # lines again.
+      if [ "$(git cherry "$main" "$sha" "$sha^" | cut -c1)" = - ]; then
+        echo "Already in main, which has changed it since: $(title "$sha")"
+      else
+        clash+="$sha "
+      fi
+    fi
+  done
+  # A fix that didn't apply is only missing when the build lacks something
+  # docs-current has. Two fixes to the same lines that main has as one change:
+  # the first doesn't apply, and its pages still come out the same.
+  for sha in $clash; do
+    same=no
+    if [ -n "$tip" ]; then
+      git cat-file -e "$tip^{commit}" 2> /dev/null || git fetch -q --no-tags origin "$BRANCH"
+      same=yes
+      git diff-tree --no-commit-id --name-only -r -z "$sha" > "$said"
+      while IFS= read -r -d '' path; do
+        git diff --quiet HEAD "$tip" -- ":(literal)$path" || same=no
+      done < "$said"
+    fi
+    if [ "$same" = yes ]; then
+      echo "Already in the build, its pages match $BRANCH: $(title "$sha")"
+    else
       echo "::error::Doesn't apply on top of main any more: $(title "$sha")"
       echo "missing: $(title "$sha")" >> "$file"
       dropped+="$(title "$sha"); "
     fi
   done
+  rm -f "$said"
   out "dropped=$dropped"
 }
 
 selftest() {
-  local bad=0 self
+  local bad=0 self day="2026-12-25T21:05:47-06:00"
   self=$(realpath "$0")
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  # Every commit made here is dated $day. keep runs without these, as it does
+  # in a build, so a fix it copies has that date only if keep gave it.
+  export GIT_AUTHOR_DATE=$day GIT_COMMITTER_DATE=$day
   unset REF GITHUB_OUTPUT
+  as_build() { env -u GIT_AUTHOR_DATE -u GIT_COMMITTER_DATE "$@"; }
 
   # commit <file> <text> <message>
   commit() { mkdir -p "$(dirname "$1")"; printf '%s\n' "$2" > "$1"; git add -A; git commit -qm "$3"; }
@@ -129,7 +173,7 @@ selftest() {
   }
   # run <what> <ref wanted> <fixes to keep> <page=text wanted, ...> <text a missing line has, or ->
   run() {
-    local what=$1 ref=$2 count=$3 pages=$4 drop=$5 code=0 got keep version main page text ok=yes why=""
+    local what=$1 ref=$2 count=$3 pages=$4 drop=$5 code=0 got keep version main chosen page text ok=yes why=""
     git clone -q --bare "$tmp/origin" "$tmp/bare"
     : > "$tmp/out"
     got=$(GITHUB_OUTPUT="$tmp/out" bash "$self" choose "$tmp/bare" 2>&1) || code=$?
@@ -144,9 +188,13 @@ selftest() {
     else [ "$version" != "$main" ] || { ok=no; why+=" version is main's;"; }; fi
     git clone -q "$tmp/origin" "$tmp/run"
     : > "$tmp/out"
+    chosen=$(git -C "$tmp/bare" rev-parse "$ref")
     # shellcheck disable=SC2086
-    got+=$(cd "$tmp/run" && git checkout -q "$(git -C "$tmp/bare" rev-parse "$ref")" &&
-      GITHUB_OUTPUT="$tmp/out" bash "$self" keep "$tmp/version.txt" "$version" $keep 2>&1) || { ok=no; why+=" keep failed;"; }
+    got+=$(cd "$tmp/run" && git checkout -q "$chosen" &&
+      GITHUB_OUTPUT="$tmp/out" as_build bash "$self" keep "$tmp/version.txt" "$version" $keep 2>&1) || { ok=no; why+=" keep failed;"; }
+    # A page's Last updated line is its last commit's date: a fix copied on
+    # top keeps its own, not the time of the build.
+    [ -z "$(git -C "$tmp/run" log --format=%cI "$chosen..HEAD" | grep -vx "$day")" ] || { ok=no; why+=" a copied fix is dated by the build;"; }
     for page in $pages; do
       text=$(cat "$tmp/run/docs/wiki/${page%%=*}.md" 2> /dev/null || echo absent)
       [ "$text" = "$(tr _ ' ' <<< "${page#*=}")" ] || { ok=no; why+=" ${page%%=*} says '$text';"; }
@@ -190,6 +238,14 @@ selftest() {
   origin; git checkout -q main; commit docs/wiki/setup.md "setup, fixed" "The same fix, made on main"
   run "main has the same change under another commit: nothing missing" main 2 "setup=setup,_fixed week=first_week" -
 
+  origin; git checkout -q main; commit docs/wiki/setup.md "setup, fixed" "The same fix, made on main"
+  commit docs/wiki/setup.md "setup, fixed and more" "More on the setup page"
+  run "main has the same change, then changed it again: nothing missing" main 2 "setup=setup,_fixed_and_more week=first_week" -
+
+  origin; commit docs/wiki/setup.md "setup, fixed twice" "Fix the setup page again"
+  git checkout -q main; commit docs/wiki/setup.md "setup, fixed twice" "Both setup fixes as one, made on main"
+  run "two fixes to the same lines that main has as one: nothing missing" main 3 "setup=setup,_fixed_twice week=first_week" -
+
   origin; git checkout -q "$BRANCH"; commit docs/wiki/week.md "first week, better" "Fix made on docs-current itself"
   git checkout -q main; git merge -q --no-ff -m "Release" dev
   run "a fix with no source on dev is kept after a release" main 1 "setup=setup,_fixed week=first_week,_better" -
@@ -205,6 +261,21 @@ selftest() {
   check "a live site that can't be read is published again" behind none false
   check "a run by hand publishes even when up to date" behind abc true
   check "a clone that can't be read stops the run" unreadable
+
+  # git refuses to start a pick over a file that isn't tracked. The build
+  # stops and names the fix; it doesn't pass it off as already in main.
+  origin; git checkout -q main; commit docs/wiki/privacy.md "privacy" "Add the privacy page"
+  rm -rf "$tmp/bare"; git clone -q --bare "$tmp/origin" "$tmp/bare"; git clone -q "$tmp/origin" "$tmp/run"
+  blocked() {
+    : > "$tmp/out"; GITHUB_OUTPUT="$tmp/out" bash "$self" choose "$tmp/bare" > /dev/null
+    cd "$tmp/run"; git checkout -q "$(sed -n 's/^sha=//p' "$tmp/out")"
+    echo "in the way" > docs/wiki/week.md
+    # shellcheck disable=SC2046
+    ! as_build bash "$self" keep "$tmp/version.txt" "$(sed -n 's/^version=//p' "$tmp/out")" $(sed -n 's/^keep=//p' "$tmp/out") > "$tmp/said" 2>&1 &&
+      grep -q "Couldn't copy this docs fix on top of main: [0-9a-f]\{8\} Add the first week page\$" "$tmp/said" &&
+      ! grep -q "Already in" "$tmp/said"
+  }
+  check "a fix git can't start copying stops the build and is named" blocked
   return $bad
 }
 
