@@ -132,6 +132,10 @@ keep() {
       same=yes
       git diff-tree --no-commit-id --name-only -r -z "$sha" > "$said"
       while IFS= read -r -d '' path; do
+        # A page the fix left in place and docs-current has since renamed or
+        # removed: git carries main's text to the new name, so the old name is
+        # gone from both and matches without the fix being anywhere.
+        if git cat-file -e "$sha:$path" 2> /dev/null && ! git cat-file -e "$tip:$path" 2> /dev/null; then same=no; fi
         git diff --quiet HEAD "$tip" -- ":(literal)$path" || same=no
       done < "$said"
     fi
@@ -249,6 +253,19 @@ selftest() {
   origin; commit docs/wiki/setup.md "setup, fixed twice" "Fix the setup page again"
   git checkout -q main; commit docs/wiki/setup.md "setup, fixed twice" "Both setup fixes as one, made on main"
   run "two fixes to the same lines that main has as one: nothing missing" main 3 "setup=setup,_fixed_twice week=first_week" -
+
+  # git carries main's text to the page's new name, so no page is left at the
+  # name the fix touched, in the build or on docs-current.
+  origin; git mv docs/wiki/setup.md docs/wiki/install.md; git commit -qm "Rename the setup page"
+  git checkout -q main; commit docs/wiki/setup.md "setup, rewritten" "Rewrite the setup page"
+  run "a fix that no longer applies to a page docs-current renamed since: named" main 3 "setup=absent install=setup,_rewritten week=first_week" "Fix the setup page"
+
+  # keep doesn't try to tell a renamed page from a removed one, so a fix to a
+  # page both branches removed is named too: a red run that wasn't needed,
+  # not a fix lost quietly.
+  origin; git rm -q docs/wiki/setup.md; git commit -qm "Remove the setup page"
+  git checkout -q main; git rm -q docs/wiki/setup.md; git commit -qm "Remove the setup page, on main"
+  run "a fix to a page both branches removed since: named" main 3 "setup=absent week=first_week" "Fix the setup page"
 
   origin; git checkout -q "$BRANCH"; commit docs/wiki/week.md "first week, better" "Fix made on docs-current itself"
   git checkout -q main; git merge -q --no-ff -m "Release" dev
