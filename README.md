@@ -9,6 +9,8 @@ The Publish workflow here runs every 15 minutes, builds the site when the pages 
 It publishes one of two branches of the firmware repo:
 
 - `docs-current`: `main` plus docs fixes that shouldn't wait for a release. Used while it has everything `main` has.
-- `main`: what the last release brought. Used after a release, until `docs-current` is started again from `main`.
+- `main`: used when it has moved ahead of `docs-current`, after a release or a page merged straight into `main`. Each fix on `docs-current` that `main` doesn't have is copied on top for the build, so a fix that was live stays live.
 
-If a release goes out without a fix that was live from `docs-current`, the run publishes the release and then fails, naming the fix.
+A fix that no longer applies on top of `main` can't be kept. The run publishes the rest and fails, naming the fix, and so does every run after it until `docs-current` is started again from `main` with that fix. The live site's `/version.txt` names what it was built from and any fix it is without. A fix isn't counted as missing when `main` made the same change itself, or when the pages it touched come out the same as on `docs-current`. If git can't start copying a fix at all, the build stops and the live site stays as it was.
+
+`pick.sh` makes these choices. `bash pick.sh --selftest` runs it against small repos it builds, and the Test workflow runs that on every pull request.
