@@ -30,7 +30,7 @@ title() { git log -1 --abbrev=8 --format='%h %s' "$1"; }
 
 choose() {
   export GIT_DIR=$1
-  local ref=${REF:-} keep="" names="" sha source version
+  local ref=${REF:-} keep="" names="" fixes sha source version
   # Any failure to read the clone stops here, before an absent branch could be
   # taken for "no early fixes".
   git rev-parse --verify -q refs/heads/main > /dev/null || { echo "::error::No main branch in $GIT_DIR."; return 1; }
@@ -44,7 +44,10 @@ choose() {
     ref=$BRANCH
   else
     ref=main
-    for sha in $(git rev-list --no-merges --reverse "refs/heads/main..refs/heads/$BRANCH"); do
+    # Listed before the loop: a list git couldn't make must stop the run, and
+    # a command inside "for ... in" that fails only leaves the loop empty.
+    fixes=$(git rev-list --no-merges --reverse "refs/heads/main..refs/heads/$BRANCH")
+    for sha in $fixes; do
       source=$(source_of "$sha")
       # A source this clone doesn't have isn't in main either.
       if [ -n "$source" ] && git merge-base --is-ancestor "$source" refs/heads/main 2> /dev/null; then continue; fi
@@ -68,7 +71,8 @@ choose() {
 
 compare() {
   local live_version missing go=true
-  live_version=$(printf '%s\n' "${LIVE:-none}" | head -n1)
+  live_version=${LIVE:-none}
+  live_version=${live_version%%$'\n'*}
   missing=$(printf '%s\n' "${LIVE:-}" | sed -n 's/^missing: //p' | paste -sd '|' | sed 's/|/; /g')
   echo "Chosen is $VERSION, live is $live_version"
   if [ "${FORCE:-false}" != true ] && [ "$live_version" = "$VERSION" ]; then
@@ -159,7 +163,7 @@ selftest() {
   # commit <file> <text> <message>
   commit() { mkdir -p "$(dirname "$1")"; printf '%s\n' "$2" > "$1"; git add -A; git commit -qm "$3"; }
   # A firmware repo: main, a fix to setup.md and a new page week.md on dev,
-  # and docs-current with both copied over. $1: set up main before the copy.
+  # and docs-current with both copied over. Each case changes main after it.
   origin() {
     rm -rf "$tmp/origin" "$tmp/bare" "$tmp/run"
     git init -q -b main "$tmp/origin"
@@ -256,11 +260,19 @@ selftest() {
   by_name() { : > "$tmp/out"; REF=dev GITHUB_OUTPUT="$tmp/out" bash "$self" choose "$tmp/bare" > /dev/null && grep -qx "sha=$(git rev-parse dev)" "$tmp/out"; }
   behind() { : > "$tmp/out"; LIVE=$1 VERSION=abc FORCE=$2 GITHUB_OUTPUT="$tmp/out" bash "$self" compare > /dev/null && grep -qx go=true "$tmp/out"; }
   unreadable() { ! GITHUB_OUTPUT="$tmp/out" bash "$self" choose "$tmp/nowhere" > /dev/null 2>&1; }
+  # A git that can't list commits, and does everything else.
+  mkdir "$tmp/bin"
+  printf '#!/bin/sh\n[ "$1" = rev-list ] && exit 1\nexec "%s" "$@"\n' "$(command -v git)" > "$tmp/bin/git"
+  chmod +x "$tmp/bin/git"
+  unlisted() { : > "$tmp/out"; ! PATH="$tmp/bin:$PATH" GITHUB_OUTPUT="$tmp/out" bash "$self" choose "$tmp/bare" > /dev/null 2>&1 && ! grep -q '^ref=' "$tmp/out"; }
   check "a branch by name is published as it is" by_name
   check "a live site on another version is published again" behind def false
   check "a live site that can't be read is published again" behind none false
   check "a run by hand publishes even when up to date" behind abc true
   check "a clone that can't be read stops the run" unreadable
+  git checkout -q main; commit docs/wiki/privacy.md "privacy" "Add the privacy page"
+  rm -rf "$tmp/bare"; git clone -q --bare "$tmp/origin" "$tmp/bare"
+  check "a list of fixes git can't make stops the run" unlisted
 
   # git refuses to start a pick over a file that isn't tracked. The build
   # stops and names the fix; it doesn't pass it off as already in main.
